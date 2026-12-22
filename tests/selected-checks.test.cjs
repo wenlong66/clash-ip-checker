@@ -29,6 +29,8 @@ test('loading lists nodes for selection without starting a check', async () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, '/api/prepare');
     assert.equal(calls[0].body.yaml_content, app.yamlContent);
+    assert.equal(calls[0].body.config.source, 'ping0');
+    assert.equal(calls[0].body.config.fallback, false);
     assert.equal(app.nodes.length, 3);
     assert.deepEqual(Array.from(app.selected), [0, 2, 3]);
     assert.equal(app.isRunning, false);

@@ -61,7 +61,7 @@ function app() {
             clash_api_secret: '',
             // 可选配置
             source: 'ping0',
-            fallback: true,
+            fallback: false,
             output_suffix: '_checked',
             selector_name: 'GLOBAL',
             headless: true,
@@ -277,19 +277,19 @@ function app() {
             };
         },
 
-        async recheckNode(node) {
+        async recheckNode(node, verifyPing0 = false) {
             if (this.isRunning || this.isRechecking) return;
 
             this.isRechecking = true;
             const originalName = node.name;
-            node.name = "⏳ 检测中..."; // Visual feedback
+            node.name = verifyPing0 ? "请在弹出的 Ping0 窗口中完成验证（2 分钟内）" : "⏳ 检测中...";
 
             try {
                 const res = await fetch(`/api/nodes/${node.id}/recheck`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        config: this.config
+                        config: this.config, verify_ping0: verifyPing0
                     })
                 });
 

@@ -217,7 +217,7 @@
                         <legend>核心配置</legend>
                         <label style="margin-bottom: 0.5rem;">
                             <input type="checkbox" x-model="config.fast_mode">
-                            极速模式 (使用API接口，无Bot占比)
+                            极速模式（可选数据源，无 Bot 占比）
                         </label>
 
                         <!-- Fast Mode Sub-options -->
@@ -226,13 +226,13 @@
                             <label style="margin-bottom: 0.5rem; font-size: 0.9em;">
                                 优先数据源
                                 <select x-model="config.source" style="margin-top: 0.2rem; padding: 0.4rem;">
-                                    <option value="ping0">Ping0 (有共享人数，不稳定建议勾选降级)</option>
-                                    <option value="ippure">IPPure (无共享人数，稳定)</option>
+                                    <option value="ping0">Ping0（风控值、共享人数估计）</option>
+                                    <option value="ippure">IPPure（无共享人数）</option>
                                 </select>
                             </label>
                             <label style="font-size: 0.9em;">
                                 <input type="checkbox" x-model="config.fallback">
-                                数据源降级 (优选失败时尝试备用)
+                                数据源降级（失败时自动尝试备用源，不进行人工验证）
                             </label>
                         </div>
                         <label>
@@ -371,6 +371,10 @@
                                     x-text="node.source"></span>
                                 <small x-show="node.status && node.status !== 'pending'" x-text="node.status"></small>
                                 <small x-show="node.error" x-text="node.error"></small>
+                                <small x-show="node.status === '⚠️ 降级'" x-text="node.fallback_reason"></small>
+                                <button x-show="config.fast_mode && config.source === 'ping0' && !config.fallback && node.verification_required && node.status !== 'pending'"
+                                    class="small outline" @click="recheckNode(node, true)"
+                                    :disabled="isRunning || isRechecking" title="切换到该节点，在弹出的浏览器中完成验证">人工验证 Ping0</button>
                             </td>
                             <td>
                                 <button class="small outline" @click="startEdit(node)">✏️</button>
@@ -379,7 +383,7 @@
                                     <span x-show="!isRechecking || editingId === node.id">🔄</span>
                                     <span x-show="isRechecking && editingId !== node.id" style="opacity:0.5">⏳</span>
                                 </button>
-                                <button class="small outline danger" @click="deleteNode(node)">🗑️</button>
+                                <button class="small outline danger" @click="deleteNode(node)" :disabled="isRechecking">🗑️</button>
                             </td>
                         </tr>
                     </template>

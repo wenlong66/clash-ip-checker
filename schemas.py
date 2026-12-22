@@ -25,6 +25,7 @@ class ExportRequest(BaseModel):
 
 class RecheckRequest(BaseModel):
     config: Dict[str, Any] = {}
+    verify_ping0: bool = False
 
 
 class FailoverNode(BaseModel):

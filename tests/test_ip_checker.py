@@ -1,10 +1,16 @@
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from curl_cffi.requests.exceptions import Timeout
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from core.ip_checker import IPChecker
 
 
 IP = '203.0.113.10'
+PAGE = f"""<script>window.ip = "{IP}";</script>
+<div class="riskitem riskcurrent">
+    <span class="value"> 15% </span>
+</div><div usecount="100 - 1000 (风险)"></div>"""
 
 
 def quality_result(source='ippure', **overrides):
@@ -19,6 +25,68 @@ class IPCheckerTests(unittest.IsolatedAsyncioTestCase):
         self.checker = IPChecker()
         self.checker.get_simple_ip = AsyncMock(return_value=IP)
         self.checker.ippure.check = AsyncMock(return_value=quality_result())
+
+    async def check_pages(self, *pages, fallback=True):
+        with patch('core.sources.ping0.AsyncSession') as factory:
+            get = factory.return_value.__aenter__.return_value.get
+            get.side_effect = pages
+            return await self.checker.check_fast(fallback=fallback)
+
+    async def test_ping0_reads_formatted_page_even_with_cloudflare_script(self):
+        page = PAGE + '<script src="/cdn-cgi/challenge-platform/script.js"></script>'
+        result = await self.check_pages(Mock(status_code=200, text=page))
+        self.assertEqual(result['source'], 'ping0')
+        self.assertEqual(result['pure_score'], '15%')
+        self.assertEqual(result['shared_users'], '100 - 1000 (风险)')
+
+    async def test_ping0_verification_is_explained_without_retry(self):
+        blocked = Mock(status_code=200, text='<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>')
+        good = Mock(status_code=200, text=PAGE)
+        result = await self.check_pages(blocked, good)
+        self.assertEqual(result['source'], 'ippure')
+        self.assertIn('Cloudflare', result['fallback_reason'])
+        self.assertFalse(result.get('verification_required'))
+        strict = await self.check_pages(blocked, good, fallback=False)
+        self.assertIn('Cloudflare', strict['error'])
+        self.assertTrue(strict['verification_required'])
+        self.checker.ippure.check.assert_awaited_once()
+
+    async def test_both_sources_failing_does_not_request_manual_verification(self):
+        self.checker.ippure.check.return_value = None
+        blocked = Mock(status_code=403, text='cf-turnstile')
+        result = await self.check_pages(blocked, fallback=True)
+        self.checker.ippure.check.assert_awaited_once()
+        self.assertTrue(result['error'])
+        self.assertFalse(result.get('verification_required'))
+
+    async def test_manual_verification_reads_same_browser_page_and_closes_it(self):
+        with patch('core.sources.ping0.async_playwright') as driver:
+            launch = driver.return_value.__aenter__.return_value.chromium.launch
+            browser = launch.return_value
+            page = browser.new_page.return_value
+            page.content.return_value = PAGE
+            proxy = 'http://127.0.0.1:7890'
+            result = await self.checker.ping0.verify(proxy)
+            launch.assert_awaited_once_with(headless=False, proxy={'server': proxy})
+            self.assertEqual(result['pure_score'], '15%')
+            self.assertEqual(result['shared_users'], '100 - 1000 (风险)')
+            browser.close.assert_awaited_once()
+            page.wait_for_selector.side_effect = PlaywrightTimeout('timeout')
+            failed = await self.checker.ping0.verify(proxy)
+            self.assertTrue(failed['error'])
+            self.assertEqual(browser.close.await_count, 2)
+
+    async def test_ping0_transient_failure_retries_once(self):
+        for failure in (Timeout('timeout'), Mock(status_code=502, text='')):
+            self.checker.clear_cache()
+            result = await self.check_pages(failure, Mock(status_code=200, text=PAGE))
+            self.assertEqual(result['source'], 'ping0')
+        self.checker.ippure.check.assert_not_awaited()
+
+    async def test_ping0_rate_limit_is_not_retried(self):
+        result = await self.check_pages(Mock(status_code=429, text=''), Mock(status_code=200, text=PAGE), fallback=False)
+        self.assertIn('429', result['error'])
+        self.checker.ippure.check.assert_not_awaited()
 
     async def test_ping0_ip_only_page_uses_fallback(self):
         session = AsyncMock()

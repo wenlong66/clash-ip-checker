@@ -9,6 +9,27 @@ from web import lifespan
 
 
 class CheckResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_verification_rechecks_ping0_via_selected_node(self):
+        from core.ip_checker import IPChecker
+        checker = IPChecker()
+        checker.ping0.verify = AsyncMock(return_value={
+            'ip': '203.0.113.1', 'pure_score': '15%', 'shared_users': '1 - 10', 'source': 'ping0',
+        })
+        node = {'id': 0, 'name': 'A', 'verification_required': True, 'fallback_reason': 'Cloudflare'}
+        state = SimpleNamespace(checker=checker, nodes=[node], events=[], is_running=False)
+        controller = Mock(set_mode=AsyncMock(), switch_proxy=AsyncMock(return_value=True),
+                          get_running_port=AsyncMock(return_value=7890))
+        with patch('routers.api.state', state), patch('routers.api.ClashController', return_value=controller), \
+                patch('routers.api.asyncio.sleep', new_callable=AsyncMock):
+            await recheck_node(0, RecheckRequest(config={'fallback': False}, verify_ping0=True))
+        controller.switch_proxy.assert_awaited_once_with('GLOBAL', 'A')
+        checker.ping0.verify.assert_awaited_once_with('http://127.0.0.1:7890')
+        self.assertEqual(state.nodes[0]['status'], '✅')
+        self.assertEqual(state.nodes[0]['shared'], '1 - 10')
+        self.assertFalse(state.nodes[0]['verification_required'])
+        self.assertIsNone(state.nodes[0]['fallback_reason'])
+        self.assertFalse(state.is_running)
+
     async def check_node(self, result, config, recheck, name='Test node'):
         proxy = {'name': name}
         node = {'id': 0, 'name': proxy['name'], 'original_name': proxy['name'], 'proxy_config': proxy}
@@ -78,9 +99,11 @@ class CheckResultTests(unittest.IsolatedAsyncioTestCase):
             for primary, actual in (('ping0', 'ippure'), ('ippure', 'ping0')):
                 with self.subTest(recheck=recheck, primary=primary):
                     node = await self.check_node(
-                        {'source': actual, 'pure_score': '27%', 'error': None}, {'source': primary}, recheck,
+                        {'source': actual, 'pure_score': '27%', 'error': None, 'fallback_reason': 'HTTP 429'},
+                        {'source': primary, 'fallback': True}, recheck,
                     )
                     self.assertEqual(node['status'], '⚠️ 降级')
+                    self.assertEqual(node['fallback_reason'], 'HTTP 429')
 
     async def test_failed_checks_keep_the_error_and_are_not_degraded(self):
         for recheck in (False, True):

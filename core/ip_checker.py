@@ -111,10 +111,10 @@ class IPChecker:
         Fast mode: Prioritizes source (ping0/ippure), falls back if enabled.
         """
         try:
-            # Hard timeout of 20 seconds for entire check
+            # IP lookup (6s), Ping0 with one retry (11s), optional IPPure (5s).
             return await asyncio.wait_for(
                 self._check_fast_impl(proxy, source, fallback),
-                timeout=15
+                timeout=23 if fallback or source == "ping0" else 15
             )
         except asyncio.TimeoutError:
             print(f"     [check_fast] Total timeout exceeded")
@@ -136,18 +136,24 @@ class IPChecker:
             return self.cache[cache_key].copy()
 
         sources = (self.ping0, self.ippure) if source == "ping0" else (self.ippure, self.ping0)
+        ping0_error = None
         for index, check_source in enumerate(sources if fallback else sources[:1]):
             if index:
                 print(f"     [Check] {source} failed, falling back...")
             result = await check_source.check(proxy)
             if self._is_usable_result(result):
+                if ping0_error:
+                    result = {**result, "fallback_reason": ping0_error}
                 cache_key = ("fast", source, fallback, result["ip"])
                 self.cache = {**self.cache, cache_key: result.copy()}
                 return result
+            if check_source is self.ping0:
+                ping0_error = (result or {}).get("error") or "Ping0 的 IP 或风控值无效"
                 
         # 3. Failed
         return {
             "pure_emoji": "❓", "shared_emoji": "❓", "ip_attr": "❓", "ip_src": "❓",
             "pure_score": "❓", "shared_users": "N/A", "full_string": "【❌ Check Failed】", 
-            "ip": "❓", "error": f"All sources failed (Primary: {source})", "source": "failed"
+            "verification_required": not fallback and ping0_error == self.ping0.verification_error,
+            "ip": "❓", "error": ping0_error or f"All sources failed (Primary: {source})", "source": "failed"
         }

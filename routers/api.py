@@ -124,6 +124,8 @@ async def _run_check(nodes: List[Dict], config: Dict):
                 "native": result.get("ip_src", "❓"),
                 "source": result.get("source", "unknown"),
                 "status": _check_status(result, source if fast_mode else "ippure"),
+                "fallback_reason": result.get("fallback_reason"),
+                "verification_required": result.get("verification_required", False),
                 "error": result.get("error"),
                 "proxy_config": proxy
             }
@@ -338,7 +340,6 @@ async def recheck_node(node_id: int, request: RecheckRequest):
     
     # Get config from request
     config = request.config
-    print(f"[Debug] Recheck config received: {config}") # Debug print
     if not config:
         print("[Warning] Received EMPTY config for recheck! This usually means frontend app.js is outdated (cached).")
 
@@ -349,19 +350,20 @@ async def recheck_node(node_id: int, request: RecheckRequest):
     source = config.get("source", "ping0")
     fallback = config.get("fallback", True)
     headless = config.get("headless", True)
-    
-    # Update checker headless setting dynamically
+    if request.verify_ping0 and (
+        not fast_mode or source != "ping0" or fallback or not target_node.get("verification_required")
+    ):
+        raise HTTPException(status_code=400, detail="仅在单独使用 Ping0 且该节点需要验证时可进行人工验证")
+
     state.checker.headless = headless
-   
-
-
-
     controller = ClashController(api_url, api_secret)
     
+    state.is_running = True
     try:
         # 1. Switch
         print(f"[Recheck] Switching to: {original_name}")
-        await controller.set_mode("global")
+        if not await controller.set_mode("global") and request.verify_ping0:
+            raise HTTPException(status_code=502, detail="无法切换全局模式，已取消 Ping0 验证")
         switched = await controller.switch_proxy(selector, original_name)
         
         if not switched:
@@ -377,7 +379,11 @@ async def recheck_node(node_id: int, request: RecheckRequest):
         proxy_url = f"http://127.0.0.1:{port}"
         
          # 3. Check IP through Clash proxy
-        if fast_mode:
+        if request.verify_ping0:
+            result = await state.checker.ping0.verify(proxy_url)
+            if not state.checker._is_usable_result(result):
+                raise HTTPException(status_code=502, detail=result.get("error") or "Ping0 验证后数据无效")
+        elif fast_mode:
             result = await state.checker.check_fast(proxy_url, source=source, fallback=fallback)
         else:
             result = await state.checker.check_browser(proxy=proxy_url)
@@ -394,9 +400,13 @@ async def recheck_node(node_id: int, request: RecheckRequest):
             "native": result.get("ip_src", "❓"),
             "source": result.get("source", "unknown"),
             "status": _check_status(result, source if fast_mode else "ippure"),
+            "fallback_reason": result.get("fallback_reason"),
+            "verification_required": result.get("verification_required", False),
             "error": result.get("error"),
         })
         
+        if target_index >= len(state.nodes) or state.nodes[target_index] is not target_node:
+            raise HTTPException(status_code=409, detail="节点列表已改变，请重新检测")
         state.nodes[target_index] = node_data
         
         # 5. Push Event manually to trigger UI update
@@ -408,9 +418,13 @@ async def recheck_node(node_id: int, request: RecheckRequest):
         
         return {"status": "success", "node": node_data}
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"[Recheck] Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        state.is_running = False
 
 
 @router.post("/export")
