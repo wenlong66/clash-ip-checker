@@ -9,6 +9,9 @@ from web import lifespan
 
 
 class CheckResultTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.google = self.enterContext(patch('routers.api.check_google_region', return_value='美國'))
+
     async def test_verification_rechecks_ping0_via_selected_node(self):
         from core.ip_checker import IPChecker
         checker = IPChecker()
@@ -26,6 +29,7 @@ class CheckResultTests(unittest.IsolatedAsyncioTestCase):
         checker.ping0.verify.assert_awaited_once_with('http://127.0.0.1:7890')
         self.assertEqual(state.nodes[0]['status'], '✅')
         self.assertEqual(state.nodes[0]['shared'], '1 - 10')
+        self.assertEqual(state.nodes[0]['google_region'], '美國')
         self.assertFalse(state.nodes[0]['verification_required'])
         self.assertIsNone(state.nodes[0]['fallback_reason'])
         self.assertFalse(state.is_running)
@@ -47,6 +51,16 @@ class CheckResultTests(unittest.IsolatedAsyncioTestCase):
             else:
                 await _run_check([node], config)
         return state.nodes[0]
+
+    async def test_google_failure_preserves_quality_and_shared_count(self):
+        self.google.return_value = '查询失败'
+        result = {'source': 'ping0', 'pure_score': '17%', 'shared_users': '100 - 1000'}
+        for recheck in (False, True):
+            node = await self.check_node(result, {}, recheck)
+            self.assertEqual(node['google_region'], '查询失败')
+            self.assertEqual(node['status'], '✅')
+            self.assertEqual(node['risk'], '17%')
+            self.assertEqual(node['shared'], '100 - 1000')
 
     async def test_flag_named_nodes_work_with_gbk_output(self):
         name = '🇦🇺 测试节点'
@@ -93,6 +107,8 @@ class CheckResultTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(recheck=recheck, config=config):
                     node = await self.check_node({'source': source, 'pure_score': '0%', 'error': None}, config, recheck)
                     self.assertEqual(node['status'], '✅')
+                    self.assertEqual(node['google_region'], '美國')
+                    self.google.assert_awaited_with('http://127.0.0.1:7890')
 
     async def test_fallback_results_are_degraded_in_either_direction(self):
         for recheck in (False, True):
@@ -112,6 +128,7 @@ class CheckResultTests(unittest.IsolatedAsyncioTestCase):
                     {'source': 'failed', 'pure_score': '❓', 'error': 'All sources failed'}, {}, recheck,
                 )
                 self.assertEqual(node['status'], '❌ 失败')
+                self.assertEqual(node['google_region'], '美國')
                 self.assertEqual(node['error'], 'All sources failed')
 
 

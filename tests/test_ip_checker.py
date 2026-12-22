@@ -1,9 +1,9 @@
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from curl_cffi.requests.exceptions import Timeout
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
-from core.ip_checker import IPChecker
+from core.ip_checker import IPChecker, check_google_region
 
 
 IP = '203.0.113.10'
@@ -21,6 +21,23 @@ def quality_result(source='ippure', **overrides):
 
 
 class IPCheckerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_google_region_uses_node_and_country_version_only(self):
+        proxy = 'http://127.0.0.1:7890'
+        with patch('core.ip_checker.aiohttp.ClientSession') as factory:
+            session = MagicMock()
+            factory.return_value.__aenter__.return_value = session
+            response = session.get.return_value.__aenter__.return_value
+            response.status = 200
+            response.text = AsyncMock(return_value=(
+                '<p>中國</p><p><a data-name="country-version" role="button">國家/地區版本：</a> 美國</p>'
+            ))
+            self.assertEqual(await check_google_region(proxy), '美國')
+            self.assertEqual(session.get.call_args.kwargs['proxy'], proxy)
+            response.text.return_value = '<p>美國</p>'
+            self.assertEqual(await check_google_region(proxy), '查询失败')
+            response.text.side_effect = TimeoutError()
+            self.assertEqual(await check_google_region(proxy), '查询失败')
+
     def setUp(self):
         self.checker = IPChecker()
         self.checker.get_simple_ip = AsyncMock(return_value=IP)

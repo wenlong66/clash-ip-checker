@@ -1,6 +1,7 @@
 import asyncio
 import re
 import aiohttp
+from html import unescape
 from ipaddress import ip_address
 from typing import Optional, Dict
 
@@ -8,6 +9,22 @@ from typing import Optional, Dict
 from .sources.ping0 import Ping0Source
 from .sources.ippure import IPPureSource
 from .sources.browser import BrowserSource
+
+
+async def check_google_region(proxy: str) -> str:
+    url = "https://policies.google.com/terms?hl=zh-TW&fg=1&client_theme=light"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(url, proxy=proxy, allow_redirects=False) as response:
+                if response.status == 200:
+                    html = await response.text(encoding="utf-8")
+                    match = re.search(r'data-name="country-version"[^>]*>[^<]*</a>\s*([^<]+)</p>', html)
+                    if match:
+                        return unescape(match[1]).strip() or "查询失败"
+    except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
+        pass
+    return "查询失败"
+
 
 class IPChecker:
     def __init__(self, headless=True):

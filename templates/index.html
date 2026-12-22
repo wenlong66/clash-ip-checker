@@ -338,6 +338,7 @@
                         <th><input type="checkbox" @change="toggleAll" :checked="selected.length === nodes.length"></th>
                         <th>节点名</th>
                         <th>IP</th>
+                        <th>Google 地区</th>
                         <th>风控</th>
                         <th x-show="config.fast_mode">共享</th>
                         <th x-show="!config.fast_mode">Bot</th>
@@ -359,6 +360,7 @@
                                     @keyup.enter="saveEdit(node)" @keyup.escape="cancelEdit" class="inline-edit">
                             </td>
                             <td x-text="node.ip"></td>
+                            <td x-text="node.status === 'pending' ? '—' : (node.google_region || '—')"></td>
                             <td><span :class="getRiskClass(node.risk)" x-text="node.risk"></span></td>
                             <td x-show="config.fast_mode"><span :class="getSharedClass(node.shared)"
                                     x-text="node.shared || 'N/A'"></span></td>

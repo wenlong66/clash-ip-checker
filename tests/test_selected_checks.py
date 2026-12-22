@@ -110,6 +110,7 @@ class SelectedCheckWorkerTests(unittest.IsolatedAsyncioTestCase):
                     switch_proxy=AsyncMock(return_value=outcome != 'switch_failed'),
                 )
                 with patch.object(api, 'state', state), patch.object(api, 'ClashController', return_value=controller), \
+                        patch.object(api, 'check_google_region', return_value='中國'), \
                         patch('routers.api.asyncio.sleep', new_callable=AsyncMock):
                     await api._run_check(nodes[1:], CONFIG)
                 self.assertEqual(state.nodes[0], nodes[0])

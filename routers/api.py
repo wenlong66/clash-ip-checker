@@ -12,6 +12,7 @@ from typing import Dict, List, Any
 from state import state
 from schemas import StartRequest, SelectedCheckRequest, UpdateNodeRequest, ExportRequest, RecheckRequest
 from core.clash_api import ClashController
+from core.ip_checker import check_google_region
 from routers.failover import export_target
 from utils.exports import save_export
 from utils.network import import_url
@@ -24,6 +25,16 @@ def _check_status(result: Dict, expected_source: str) -> str:
     if result.get("error") or result.get("pure_score") in (None, "", "❓"):
         return "❌ 失败"
     return "✅" if result.get("source") == expected_source else "⚠️ 降级"
+
+
+async def _check_node(proxy_url, fast_mode, source, fallback, verify_ping0=False):
+    if verify_ping0:
+        quality = state.checker.ping0.verify(proxy_url)
+    elif fast_mode:
+        quality = state.checker.check_fast(proxy_url, source=source, fallback=fallback)
+    else:
+        quality = state.checker.check_browser(proxy=proxy_url)
+    return await asyncio.gather(quality, check_google_region(proxy_url))
 
 
 # --- Helper Function to run check in background ---
@@ -107,16 +118,14 @@ async def _run_check(nodes: List[Dict], config: Dict):
             await asyncio.sleep(1)
             
             # 3. Check IP through Clash proxy
-            if fast_mode:
-                result = await state.checker.check_fast(proxy_url, source=source, fallback=fallback)
-            else:
-                result = await state.checker.check_browser(proxy=proxy_url)
+            result, region = await _check_node(proxy_url, fast_mode, source, fallback)
             
             node_data = {
                 "id": node_id,
                 "original_name": name,
                 "name": f"{name}{result.get('full_string', '')}",
                 "ip": result.get("ip", "❓"),
+                "google_region": region,
                 "risk": result.get("pure_score", "❓"),
                 "bot": result.get("bot_score", "N/A"),  # For non-fast mode
                 "shared": result.get("shared_users", "N/A"),  # For fast mode
@@ -378,21 +387,17 @@ async def recheck_node(node_id: int, request: RecheckRequest):
         port = await controller.get_running_port()
         proxy_url = f"http://127.0.0.1:{port}"
         
-         # 3. Check IP through Clash proxy
-        if request.verify_ping0:
-            result = await state.checker.ping0.verify(proxy_url)
-            if not state.checker._is_usable_result(result):
-                raise HTTPException(status_code=502, detail=result.get("error") or "Ping0 验证后数据无效")
-        elif fast_mode:
-            result = await state.checker.check_fast(proxy_url, source=source, fallback=fallback)
-        else:
-            result = await state.checker.check_browser(proxy=proxy_url)
+        # 3. Check IP through Clash proxy
+        result, region = await _check_node(proxy_url, fast_mode, source, fallback, request.verify_ping0)
+        if request.verify_ping0 and not state.checker._is_usable_result(result):
+            raise HTTPException(status_code=502, detail=result.get("error") or "Ping0 验证后数据无效")
         
         # 4. Update Node
         node_data = target_node.copy()
         node_data.update({
             "name": f"{original_name}{result.get('full_string', '')}",
             "ip": result.get("ip", "❓"),
+            "google_region": region,
             "risk": result.get("pure_score", "❓"),
             "bot": result.get("bot_score", "N/A"),
             "shared": result.get("shared_users", "N/A"),
