@@ -1,4 +1,4 @@
-"""Export a loaded ApexCore Clash config without writing a memory dump."""
+"""Export the local Qingyunti client's loaded Clash config without writing a memory dump."""
 import argparse
 import ctypes as c
 import ctypes.wintypes as w
@@ -41,21 +41,30 @@ def config_candidates(raw):
     for match in re.finditer(rb'(?m)^proxies\s*:|"proxies"\s*:\s*\[', raw):
         lower = max(0, match.start() - 2_000_000)
         upper = min(len(raw), match.end() + 2_000_000)
-        start = raw.rfind(b'\0', lower, match.start()) + 1
-        end = raw.find(b'\0', match.end(), upper)
-        config = parse_config(raw[start:end]) if end >= 0 else None
+        start = max(lower, raw.rfind(b'\0', lower, match.start()) + 1)
+        config = None
+        if start >= 8:
+            # shortcut: this client's 64-bit Dart UTF-8 buffer has an 8-byte tagged length; recheck after layout changes.
+            tagged = int.from_bytes(raw[start - 8:start], 'little')
+            length = tagged >> 1
+            if not tagged & 1 and match.end() - start <= length <= min(2_000_000, upper - start):
+                config = parse_config(raw[start:start + length])
         if not config:
-            starts = [lower + item.start() for item in re.finditer(rb'\{', raw[lower:match.start()])][-512:]
+            end = raw.find(b'\0', match.end(), upper)
+            config = parse_config(raw[start:end]) if end >= 0 else None
+        if not config and match.group().startswith(b'"'):
+            prefix = raw[lower:match.start()].decode('utf-8', errors='replace')
+            text = prefix + raw[match.start():upper].decode('utf-8', errors='replace')
+            starts = [item.start() for item in re.finditer(r'\{', prefix)][-512:]
             for offset in reversed(starts):
-                if offset in checked:
+                if (lower, offset) in checked:
                     continue
-                checked.add(offset)
-                text = raw[offset:upper].decode('utf-8', errors='replace')
+                checked.add((lower, offset))
                 try:
-                    _, length = decoder.raw_decode(text)
+                    _, end = decoder.raw_decode(text, offset)
                 except (ValueError, RecursionError):
                     continue
-                config = parse_config(text[:length].encode('utf-8'))
+                config = parse_config(text[offset:end].encode('utf-8'))
                 if config:
                     break
         if config and config not in result:
@@ -101,7 +110,7 @@ def active_server_hosts(pid, proxies):
     return hosts
 
 
-def extract(pid):
+def read_config(pid, expected_path):
     class MemoryInfo(c.Structure):
         _fields_ = [("base", c.c_void_p), ("allocation", c.c_void_p),
                     ("allocation_protect", w.DWORD), ("size", c.c_size_t),
@@ -124,8 +133,8 @@ def extract(pid):
         length = w.DWORD(len(path))
         if not kernel.QueryFullProcessImageNameW(handle, 0, path, c.byref(length)):
             raise c.WinError(c.get_last_error())
-        if Path(path.value) != APEX_CORE:
-            raise RuntimeError("PID does not belong to the expected ApexCore.exe")
+        if Path(path.value) != expected_path:
+            raise RuntimeError(f"PID does not belong to the expected {expected_path.name}")
         address = 0
         info = MemoryInfo()
         while kernel.VirtualQueryEx(handle, address, c.byref(info), c.sizeof(info)):
@@ -144,6 +153,26 @@ def extract(pid):
                     found = config
     finally:
         kernel.CloseHandle(handle)
+    return found
+
+
+def find_parent_pid(pid):
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}').ParentProcessId"],
+        capture_output=True, text=True, timeout=15, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    pids = result.stdout.split()
+    if len(pids) != 1 or not pids[0].isdecimal() or int(pids[0]) <= 0:
+        raise RuntimeError("无法确认 ApexCore 的父进程，请保持青云梯主程序运行后重试")
+    return int(pids[0])
+
+
+def extract(pid):
+    found = read_config(pid, APEX_CORE)
+    if found is None:
+        found = read_config(find_parent_pid(pid), APEX_CORE.with_name("Apex.exe"))
     if found is None:
         raise RuntimeError("No complete config found; keep Apex connected and retry, or recheck client version")
     return portable_config(found, active_server_hosts(pid, found["proxies"]))

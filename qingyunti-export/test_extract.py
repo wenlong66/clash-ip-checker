@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 import subprocess
 import json
 
@@ -24,19 +24,123 @@ class ExportTests(unittest.TestCase):
     def test_json_config_can_be_recovered_without_null_delimiters(self):
         config = {'proxies': [{'name': 'test', 'server': 'node.example.invalid', 'type': 'vless'}],
                   'dns': {'nameserver': ['system']}, 'rules': ['MATCH,DIRECT']}
-        raw = b'prefix bytes' + json.dumps(config).encode() + b'\xfftrailing bytes'
-        self.assertEqual(exporter.config_candidates(raw), [config])
+        for prefix in (b'prefix bytes', b'\xff' + '前缀'.encode('utf-8')):
+            with self.subTest(prefix=prefix):
+                raw = prefix + json.dumps(config).encode() + b'\xfftrailing bytes'
+                self.assertEqual(exporter.config_candidates(raw), [config])
         self.assertEqual(exporter.config_candidates(b'not a config'), [])
+
+    def test_dart_yaml_uses_exact_byte_length_not_heap_padding(self):
+        config = {'mixed-port': 7892, 'dns': {'nameserver': ['system']},
+                  'proxies': [{'name': '测试节点', 'server': 'node.example.invalid', 'type': 'vless'}],
+                  'rules': ['MATCH,测试节点']}
+        payload = exporter.yaml.safe_dump(config, allow_unicode=True, sort_keys=False).rstrip('\n').encode('utf-8')
+        header = (len(payload) << 1).to_bytes(8, 'little')
+        for suffix in (b'AB\x15\x03\0', b'AB\0'):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(exporter.config_candidates(b'prefix\0' + header + payload + suffix), [config])
+        for length in ((len(payload) << 1) | 1, (len(payload) + 4096) << 1, 0):
+            with self.subTest(length=length):
+                raw = b'prefix\0' + length.to_bytes(8, 'little') + payload + b'AB\x15\x03\0'
+                self.assertEqual(exporter.config_candidates(raw), [])
+
+    def test_core_config_is_preferred_and_hosts_use_core_pid(self):
+        config = {'proxies': [{'name': 'test', 'server': 'node.example.invalid', 'type': 'vless'}]}
+        with patch('extract.read_config', return_value=config) as read, \
+                patch('extract.find_parent_pid') as parent, \
+                patch('extract.active_server_hosts', return_value={}) as hosts:
+            result = exporter.extract(1234)
+        read.assert_called_once_with(1234, exporter.APEX_CORE)
+        parent.assert_not_called()
+        hosts.assert_called_once_with(1234, config['proxies'])
+        self.assertEqual(result['proxies'], config['proxies'])
+
+    def test_falls_back_only_to_the_core_parent_without_reassigning_core_pid(self):
+        config = {'proxies': [{'name': 'test', 'server': 'node.example.invalid', 'type': 'vless'}]}
+        for source in (config, None):
+            with self.subTest(found=source is not None), \
+                    patch('extract.read_config', side_effect=[None, source]) as read, \
+                    patch('extract.find_parent_pid', return_value=5678) as parent, \
+                    patch('extract.active_server_hosts', return_value={}) as hosts:
+                if source is None:
+                    with self.assertRaisesRegex(RuntimeError, 'No complete config found'):
+                        exporter.extract(1234)
+                    hosts.assert_not_called()
+                else:
+                    self.assertEqual(exporter.extract(1234)['proxies'], config['proxies'])
+                    hosts.assert_called_once_with(1234, config['proxies'])
+            self.assertEqual(read.call_args_list, [call(1234, exporter.APEX_CORE),
+                                                  call(5678, exporter.APEX_CORE.with_name('Apex.exe'))])
+            parent.assert_called_once_with(1234)
+
+    def test_invalid_core_identity_does_not_trigger_parent_fallback(self):
+        with patch('extract.read_config', side_effect=RuntimeError('PID does not belong')) as read, \
+                patch('extract.find_parent_pid') as parent:
+            with self.assertRaisesRegex(RuntimeError, 'PID does not belong'):
+                exporter.extract(1234)
+        read.assert_called_once_with(1234, exporter.APEX_CORE)
+        parent.assert_not_called()
+
+    def test_parent_pid_is_queried_by_core_pid_and_must_be_valid(self):
+        with patch('extract.subprocess.run') as run:
+            run.return_value.stdout = '5678\n'
+            self.assertEqual(exporter.find_parent_pid(1234), 5678)
+            self.assertIn('ProcessId = 1234', run.call_args.args[0][-1])
+            self.assertIn('ParentProcessId', run.call_args.args[0][-1])
+            self.assertEqual(run.call_args.kwargs['timeout'], 15)
+            self.assertTrue(run.call_args.kwargs['check'])
+            for output in ('', '0', '-1', '123\n456', 'not-a-pid'):
+                run.return_value.stdout = output
+                with self.subTest(output=output), self.assertRaises(RuntimeError):
+                    exporter.find_parent_pid(1234)
+
+    def test_foreign_executable_is_rejected_before_reading_memory(self):
+        for expected in (exporter.APEX_CORE, exporter.APEX_CORE.with_name('Apex.exe')):
+            kernel = MagicMock()
+            kernel.OpenProcess.return_value = 99
+            def image_name(handle, flags, path, length):
+                path.value = str(expected.with_name('unrelated.exe'))
+                return 1
+            kernel.QueryFullProcessImageNameW.side_effect = image_name
+            with self.subTest(expected=expected.name), \
+                    patch('extract.c.WinDLL', return_value=kernel, create=True):
+                with self.assertRaisesRegex(RuntimeError, 'PID does not belong'):
+                    exporter.read_config(1234, expected)
+            kernel.VirtualQueryEx.assert_not_called()
+            kernel.ReadProcessMemory.assert_not_called()
+            kernel.CloseHandle.assert_called_once_with(99)
+
+    def test_scan_closes_read_only_handle_when_parsing_fails(self):
+        kernel = MagicMock()
+        kernel.OpenProcess.return_value = 99
+        def image_name(handle, flags, path, length):
+            path.value = str(exporter.APEX_CORE)
+            return 1
+        def region(handle, address, output, size):
+            info = output._obj
+            info.base, info.size, info.state, info.protect, info.kind = 4096, 64, 0x1000, 4, 0x20000
+            return 1
+        kernel.QueryFullProcessImageNameW.side_effect = image_name
+        kernel.VirtualQueryEx.side_effect = region
+        kernel.ReadProcessMemory.return_value = 1
+        with patch('extract.c.WinDLL', return_value=kernel, create=True), \
+                patch('extract.config_candidates', side_effect=ValueError('invalid candidate')):
+            with self.assertRaisesRegex(ValueError, 'invalid candidate'):
+                exporter.read_config(1234, exporter.APEX_CORE)
+        kernel.OpenProcess.assert_called_once_with(0x410, False, 1234)
+        kernel.CloseHandle.assert_called_once_with(99)
 
     def test_stdout_mode_does_not_write_a_file(self):
         config = {'proxies': [{'name': 'test', 'server': 'example.com', 'type': 'vless'}]}
         with patch('extract.sys.argv', ['extract.py', '--stdout']), \
                 patch('extract.find_pid', return_value=1234), \
                 patch('extract.extract', return_value=config) as extract, \
+                patch('extract.qingyunti_geodata', return_value=config) as geodata, \
                 patch('extract.Path.write_text') as write, \
                 patch('extract.sys.stdout') as output:
             main()
         extract.assert_called_once_with(1234)
+        geodata.assert_called_once_with(config, pid=1234)
         write.assert_not_called()
         self.assertIn('proxies:', output.write.call_args.args[0])
 

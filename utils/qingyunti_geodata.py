@@ -12,7 +12,7 @@ from utils.geoip import geoip_networks
 from utils.geosite import geosite_domains
 
 
-APEX_CORE = Path(r'D:\Users\long\AppData\Local\Programs\青云梯-极速版\ApexCore.exe')
+APEX_CORE = Path(r'D:\Program Files (x86)\青云梯-极速版\ApexCore.exe')
 DOMAIN_TYPES = {0: 'DOMAIN-KEYWORD', 1: 'DOMAIN-REGEX', 2: 'DOMAIN-SUFFIX', 3: 'DOMAIN'}
 
 
